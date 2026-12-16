@@ -1,0 +1,6 @@
+*.pem
+*.key
+.env
+.oci/
+.ssh/
+.oci-retry/
