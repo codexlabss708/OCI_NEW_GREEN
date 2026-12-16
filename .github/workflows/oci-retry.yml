@@ -1,1 +1,72 @@
-
+name: OCI Retry - 2 OCPU 12 GB
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: oci-retry-single-instance
+  cancel-in-progress: false
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check workflow is still enabled
+        id: active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/oci-retry.yml" --jq .state)
+          if [ "$state" = active ]; then echo 'run=true' >> "$GITHUB_OUTPUT"; else echo 'run=false' >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/checkout@v4
+        if: steps.active.outputs.run == 'true'
+      - name: Install OCI CLI
+        if: steps.active.outputs.run == 'true'
+        run: pipx install oci-cli
+      - name: Configure OCI and SSH public key
+        if: steps.active.outputs.run == 'true'
+        env:
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+        run: |
+          set -eu
+          umask 077
+          for key in OCI_USER OCI_TENANCY OCI_FINGERPRINT OCI_REGION OCI_PRIVATE_KEY SSH_PUBLIC_KEY; do
+            if [ -z "${!key}" ]; then echo "Missing secret: $key"; exit 1; fi
+          done
+          mkdir -p "$HOME/.oci" "$HOME/.ssh" "$HOME/.oci-retry"
+          printf '%s\n' "$OCI_PRIVATE_KEY" > "$HOME/.oci/oci_api_key.pem"
+          printf '%s\n' "$SSH_PUBLIC_KEY" > "$HOME/.ssh/vm-key.pub"
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' "$OCI_USER" "$OCI_FINGERPRINT" "$OCI_TENANCY" "$OCI_REGION" "$HOME/.oci/oci_api_key.pem" > "$HOME/.oci/config"
+          chmod 600 "$HOME/.oci/config" "$HOME/.oci/oci_api_key.pem"
+          # Invalidate cached IDs if account, region or subnet selection changes.
+          hash=$(printf '%s\n' "$OCI_TENANCY" "$OCI_REGION" | sha256sum | cut -d' ' -f1)
+          echo "OCI_CACHE_SCOPE=$hash" >> "$GITHUB_ENV"
+      - name: Restore resource ID cache
+        if: steps.active.outputs.run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.oci-retry/ids.env
+          key: oci-resource-ids-v1-${{ env.OCI_CACHE_SCOPE }}-${{ vars.SUBNET_NAME }}
+      - name: Run one OCI launch attempt
+        if: steps.active.outputs.run == 'true'
+        env:
+          VM_NAME: ${{ vars.VM_NAME }}
+          SUBNET_NAME: ${{ vars.SUBNET_NAME }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: bash oci-retry.sh
+      - name: Disable workflow when done
+        if: always() && steps.active.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f "$HOME/.oci-retry/done" ]; then
+            gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/oci-retry.yml/disable"
+            echo 'Workflow disabled. Turn off the external FastCron job.'
+          fi
